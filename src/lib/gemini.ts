@@ -21,7 +21,7 @@ const TOTAL_BUDGET_MS = 18000;
 const ATTEMPT_TIMEOUT_MS = 7000;
 // If an attempt is merely slow (not failed) after this long, start the next candidate
 // without cancelling it. First non-empty answer wins.
-const HEDGE_DELAY_MS = 2500;
+const HEDGE_DELAY_MS = 1500;
 const MIN_ATTEMPT_MS = 1500;
 
 // How long a (key, model) pair is pushed to the back of the queue after failing, so a warm
@@ -290,6 +290,33 @@ const TRANSLATOR_RULES =
   "Tokens like [[URL0]], [[URL1]] stand in for links: copy them through completely unchanged, do not translate or alter them. " +
   "Reply with only the translation: no explanations, no quotes, no tags, no extra commentary.";
 
+// Recent translations, per isolate. Chat is full of repeats ("OK", "감사합니다", "cảm ơn"),
+// and a hit skips the Gemini round trip entirely. Key includes the direction and the text.
+const TRANSLATION_CACHE_MAX = 300;
+const TRANSLATION_CACHE_TTL_MS = 10 * 60_000;
+const translationCache = new Map<string, { value: string; expires: number }>();
+
+function cacheGet(key: string): string | undefined {
+  const hit = translationCache.get(key);
+  if (!hit) return undefined;
+  if (hit.expires < Date.now()) {
+    translationCache.delete(key);
+    return undefined;
+  }
+  return hit.value;
+}
+
+function cacheSet(key: string, value: string): void {
+  if (translationCache.size >= TRANSLATION_CACHE_MAX) {
+    const oldest = translationCache.keys().next().value;
+    if (oldest !== undefined) translationCache.delete(oldest);
+  }
+  translationCache.set(key, { value, expires: Date.now() + TRANSLATION_CACHE_TTL_MS });
+}
+
+// Nothing worth sending to the model: no letters at all (numbers, emoji, bare links).
+const hasLetters = (text: string) => /\p{L}/u.test(text);
+
 const wrap = (text: string) => `<text>\n${text}\n</text>`;
 
 // Pull URLs out of the text before sending it to Gemini and put the exact
@@ -315,11 +342,21 @@ function restoreUrls(text: string, urls: string[]): string {
 export async function translateText(config: GeminiConfig, text: string, targetLangCode: string): Promise<string> {
   const targetLangName = LANGUAGES[targetLangCode]?.english ?? targetLangCode;
   const { masked, urls } = maskUrls(text);
+  if (!hasLetters(text.replace(URL_RE, ""))) {
+    return text;
+  }
+  const cacheKey = `to:${targetLangCode}:${text}`;
+  const cached = cacheGet(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
   const result = await generateWithModelFallback(config, {
     system: `${TRANSLATOR_RULES} Translate into ${targetLangName}. If the text is already in ${targetLangName}, return it unchanged.`,
     user: wrap(masked),
   });
-  return restoreUrls(result.text, urls);
+  const out = restoreUrls(result.text, urls);
+  cacheSet(cacheKey, out);
+  return out;
 }
 
 // Which language is the text written in? Asking the model to guess made it echo the original
@@ -369,6 +406,14 @@ export async function translateForPair(
   const nameA = LANGUAGES[langCodeA]?.english ?? langCodeA;
   const nameB = LANGUAGES[langCodeB]?.english ?? langCodeB;
   const { masked, urls } = maskUrls(text);
+  if (!hasLetters(text.replace(URL_RE, ""))) {
+    return text;
+  }
+  const cacheKey = `pair:${langCodeA}:${langCodeB}:${text}`;
+  const cached = cacheGet(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
 
   const source = detectPairSource(text, langCodeA, langCodeB);
   if (source) {
@@ -381,7 +426,9 @@ export async function translateForPair(
         `Words from other languages inside the text are just loanwords or abbreviations: translate the whole message.`,
       user: wrap(masked),
     });
-    return restoreUrls(result.text, urls);
+    const out = restoreUrls(result.text, urls);
+    cacheSet(cacheKey, out);
+    return out;
   }
 
   const result = await generateWithModelFallback(config, {
@@ -392,7 +439,9 @@ export async function translateForPair(
       `The output must always be in a different language than the input.`,
     user: wrap(masked),
   });
-  return restoreUrls(result.text, urls);
+  const out = restoreUrls(result.text, urls);
+  cacheSet(cacheKey, out);
+  return out;
 }
 
 export async function pingGemini(config: GeminiConfig): Promise<{ model: string; sample: string }> {

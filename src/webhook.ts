@@ -83,14 +83,26 @@ export async function handleWebhook(request: Request, env: Env): Promise<Respons
   const contentText = message?.text ?? message?.caption;
 
   if (contentText) {
-    const isNew = message?.message_id ? await markProcessedOnce(redisConfig, message.message_id) : true;
+    // Dedupe and the chat config lookups are independent Redis round trips: run them together.
+    // (The lookups fill the per-isolate cache that handleTextMessage reads right after.)
+    const [isNew] = await Promise.all([
+      message?.message_id ? markProcessedOnce(redisConfig, message.message_id) : Promise.resolve(true),
+      message
+        ? Promise.all([
+            getChatPair(redisConfig, message.chat.id),
+            getUserLang(redisConfig, message.from.id),
+          ]).catch(() => undefined)
+        : undefined,
+    ]);
     if (!isNew) {
       console.log(`[webhook] duplicate delivery for message_id=${message?.message_id}, skipping`);
     } else if (message) {
       try {
+        const startedAt = Date.now();
         const stepResult = await handleTextMessage(env, redisConfig, geminiConfig, message.chat, message.from.id, contentText);
         translated = stepResult.translated;
         sendResult = stepResult.sendResult;
+        console.log(`[webhook] handled in ${Date.now() - startedAt}ms (translate + send)`);
       } catch (err) {
         ok = false;
         error = err instanceof Error ? err.message : String(err);
