@@ -5,7 +5,7 @@ import { getUserLang, setUserLang } from "./lib/userLang.js";
 import { getChatPair, setChatPair } from "./lib/chatPair.js";
 import { isSupportedLang, listSupportedLangs, LANGUAGES } from "./lib/languages.js";
 import { logWebhookEvent } from "./lib/webhookLog.js";
-import { markProcessedOnce } from "./lib/dedupe.js";
+import { markProcessedOnce, unmarkProcessed } from "./lib/dedupe.js";
 import { isAdmin, buildAdminReport } from "./lib/admin.js";
 import type { RedisConfig } from "./lib/redis.js";
 import type { ZaloChat, ZaloWebhookBody } from "./lib/types.js";
@@ -69,7 +69,7 @@ export async function handleWebhook(request: Request, env: Env): Promise<Respons
   let translated: string | undefined;
   let sendResult: unknown;
 
-  console.log("[webhook] received:", JSON.stringify(body));
+  console.log(`[webhook] received: event=${eventName} chat=${message?.chat?.id} message_id=${message?.message_id}`);
 
   // Links embedded in an ordinary text message still arrive as normal
   // message.text (translateText/translateForPair preserve the URL as-is —
@@ -83,23 +83,38 @@ export async function handleWebhook(request: Request, env: Env): Promise<Respons
   const contentText = message?.text ?? message?.caption;
 
   if (contentText) {
-    const isNew = message?.message_id ? await markProcessedOnce(redisConfig, message.message_id) : true;
+    // Dedupe and the chat config lookups are independent Redis round trips: run them together.
+    // (The lookups fill the per-isolate cache that handleTextMessage reads right after.)
+    const [isNew] = await Promise.all([
+      message?.message_id ? markProcessedOnce(redisConfig, message.message_id) : Promise.resolve(true),
+      message
+        ? Promise.all([
+            getChatPair(redisConfig, message.chat.id),
+            getUserLang(redisConfig, message.from.id),
+          ]).catch(() => undefined)
+        : undefined,
+    ]);
     if (!isNew) {
       console.log(`[webhook] duplicate delivery for message_id=${message?.message_id}, skipping`);
     } else if (message) {
       try {
+        const startedAt = Date.now();
         const stepResult = await handleTextMessage(env, redisConfig, geminiConfig, message.chat, message.from.id, contentText);
         translated = stepResult.translated;
         sendResult = stepResult.sendResult;
+        console.log(`[webhook] handled in ${Date.now() - startedAt}ms (translate + send)`);
       } catch (err) {
         ok = false;
         error = err instanceof Error ? err.message : String(err);
         console.error("[webhook] failed to handle message:", err);
+        if (message.message_id) {
+          await unmarkProcessed(redisConfig, message.message_id);
+        }
         try {
           await sendMessage(
             env.ZALO_BOT_TOKEN,
             message.chat.id,
-            "Xin lỗi, hệ thống dịch đang gặp sự cố tạm thời (server Gemini quá tải). Vui lòng thử lại sau ít phút."
+            "Xin lỗi, hệ thống dịch đang gặp sự cố tạm thời Vui lòng thử lại sau ít phút."
           );
         } catch (sendErr) {
           console.error("[webhook] also failed to send error notice:", sendErr);
@@ -136,7 +151,7 @@ export async function handleWebhook(request: Request, env: Env): Promise<Respons
     sendResult,
     ok,
     error,
-    rawBody: body,
+    rawBody: { event_name: eventName, message_id: message?.message_id },
   });
 
   return Response.json({ message: "Success" }, { status: 200 });
@@ -244,9 +259,8 @@ async function handleTextMessage(
     sendChatAction(env.ZALO_BOT_TOKEN, chatId, "typing").catch((err) =>
       console.error("[webhook] typing indicator failed:", err)
     );
-    console.log(`[webhook] pair-translating in chat ${chatId} (${pair.langA}<->${pair.langB}): "${trimmed}"`);
+    console.log(`[webhook] pair-translating in chat ${chatId} (${pair.langA}<->${pair.langB}), ${trimmed.length} chars`);
     const translated = await translateForPair(geminiConfig, trimmed, pair.langA, pair.langB);
-    console.log(`[webhook] gemini pair-translated: "${translated}"`);
     const sendResult = await sendMessage(env.ZALO_BOT_TOKEN, chatId, translated);
     return { translated, sendResult };
   }
@@ -255,12 +269,10 @@ async function handleTextMessage(
     console.error("[webhook] typing indicator failed:", err)
   );
   const targetLang = await getUserLang(redisConfig, userId);
-  console.log(`[webhook] translating for user ${userId} to ${targetLang}: "${trimmed}"`);
+  console.log(`[webhook] translating for user ${userId} to ${targetLang}, ${trimmed.length} chars`);
   const translated = await translateText(geminiConfig, trimmed, targetLang);
-  console.log(`[webhook] gemini translated: "${translated}"`);
 
   const sendResult = await sendMessage(env.ZALO_BOT_TOKEN, chatId, translated);
-  console.log("[webhook] zalo sendMessage result:", JSON.stringify(sendResult));
 
   return { translated, sendResult };
 }

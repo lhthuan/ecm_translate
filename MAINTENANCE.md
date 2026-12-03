@@ -195,6 +195,11 @@ qua Worker, thử đổi vài thứ trước khi kết luận là chặn diện 
 
 ### 5.2. Deploy khi `wrangler` không chạy được (máy trong thư mục Drive sync)
 
+> **Cập nhật 2026-12-03:** trên máy dev hiện tại (`D:\Code\ecm_translate`, ổ thật, không
+> phải Drive sync) `npx wrangler deploy` chạy bình thường (wrangler 4.170.0), đã deploy
+> thành công bằng lệnh này. Quy trình thủ công bên dưới chỉ cần khi gặp lại lỗi môi
+> trường cũ. Nếu `npm install` bị lỗi `esbuild`, thử `npm install --ignore-scripts`.
+
 Máy dev lúc migrate gặp 2 lớp vấn đề của môi trường, không phải lỗi code:
 
 1. **`npm install` trong thư mục Google Drive sync bị lỗi** (`EPERM`,
