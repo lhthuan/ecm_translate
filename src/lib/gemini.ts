@@ -322,6 +322,44 @@ export async function translateText(config: GeminiConfig, text: string, targetLa
   return restoreUrls(result.text, urls);
 }
 
+// Which language is the text written in? Asking the model to guess made it echo the original
+// when a message mixed languages (a Korean sentence containing the Vietnamese abbreviation
+// "SĐT" came back untranslated). Script detection is deterministic and free, so decide the
+// direction in code and only ask the model to translate.
+const VI_DIACRITICS = /[ăâđêôơưàáạảãằắặẳẵầấậẩẫèéẹẻẽềếệểễìíịỉĩòóọỏõồốộổỗờớợởỡùúụủũừứựửữỳýỵỷỹ]/gi;
+const SCRIPT_SIGNATURES: Record<string, RegExp> = {
+  ko: /\p{Script=Hangul}/gu,
+  ja: /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/gu,
+  zh: /\p{Script=Han}/gu,
+  th: /\p{Script=Thai}/gu,
+  ru: /\p{Script=Cyrillic}/gu,
+  vi: VI_DIACRITICS,
+};
+// Non-Latin scripts: if the text has none of a pair language's script, it is not that language.
+const NON_LATIN = new Set(["ko", "ja", "zh", "th", "ru"]);
+
+function scriptScore(text: string, lang: string): number {
+  const re = SCRIPT_SIGNATURES[lang];
+  return re ? (text.match(re)?.length ?? 0) : 0;
+}
+
+// Returns the detected source language of the two, or undefined when it can't be told.
+export function detectPairSource(text: string, langA: string, langB: string): string | undefined {
+  const scoreA = scriptScore(text, langA);
+  const scoreB = scriptScore(text, langB);
+  if (scoreA !== scoreB) {
+    return scoreA > scoreB ? langA : langB;
+  }
+  // No signal either way: if exactly one side is a non-Latin script language, the text
+  // (plain Latin letters/digits) can only be the other one.
+  const aNonLatin = NON_LATIN.has(langA);
+  const bNonLatin = NON_LATIN.has(langB);
+  if (scoreA === 0 && aNonLatin !== bNonLatin) {
+    return aNonLatin ? langB : langA;
+  }
+  return undefined;
+}
+
 export async function translateForPair(
   config: GeminiConfig,
   text: string,
@@ -331,11 +369,27 @@ export async function translateForPair(
   const nameA = LANGUAGES[langCodeA]?.english ?? langCodeA;
   const nameB = LANGUAGES[langCodeB]?.english ?? langCodeB;
   const { masked, urls } = maskUrls(text);
+
+  const source = detectPairSource(text, langCodeA, langCodeB);
+  if (source) {
+    const sourceName = source === langCodeA ? nameA : nameB;
+    const targetName = source === langCodeA ? nameB : nameA;
+    const result = await generateWithModelFallback(config, {
+      system:
+        `${TRANSLATOR_RULES} Translate from ${sourceName} into ${targetName}. ` +
+        `The output must be written in ${targetName}, never in ${sourceName}. ` +
+        `Words from other languages inside the text are just loanwords or abbreviations: translate the whole message.`,
+      user: wrap(masked),
+    });
+    return restoreUrls(result.text, urls);
+  }
+
   const result = await generateWithModelFallback(config, {
     system:
       `${TRANSLATOR_RULES} This is a two-language chat: ${nameA} and ${nameB}. ` +
       `If the text is written in ${nameA}, translate it into ${nameB}. ` +
-      `If it is written in ${nameB} (or any other language), translate it into ${nameA}.`,
+      `If it is written in ${nameB} (or any other language), translate it into ${nameA}. ` +
+      `The output must always be in a different language than the input.`,
     user: wrap(masked),
   });
   return restoreUrls(result.text, urls);
